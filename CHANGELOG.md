@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `m` above 32: distances of 65 to 125 neighbors are split correctly (SONNY-8475).
+- `insert`, `batchInsert` and `knnSearch` refuse NaN and infinite values with
+  `error.InvalidVector`; distances of finite vectors are never NaN (SONNY-8475).
+- `persist.load` works with every buffer size of the reader and does not reserve memory for
+  declared numbers; `persist.save` takes the shared lock (SONNY-8475).
+
 ## [0.1.20] - 2026-12-21
 
 ### Changed

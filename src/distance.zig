@@ -24,14 +24,17 @@ pub const DistanceMetric = enum(u8) {
 /// Compute the distance between two vectors using the given metric.
 ///
 /// Both vectors must have the same length. Asserted in debug builds.
+/// The result is never NaN: if an intermediate sum of finite values
+/// overflows and leaves no defined distance, it is infinity (farthest).
 pub fn compute(metric: DistanceMetric, a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
-    return switch (metric) {
+    const d = switch (metric) {
         .euclidean => euclidean(a, b),
         .cosine => cosine(a, b),
         .dot_product => dotProduct(a, b),
         .manhattan => manhattan(a, b),
     };
+    return if (std.math.isNan(d)) std.math.inf(f32) else d;
 }
 
 fn euclidean(a: []const f32, b: []const f32) f32 {

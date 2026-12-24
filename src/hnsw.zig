@@ -32,6 +32,8 @@ pub const HnswError = error{
     /// Config parameter out of valid range (m must be 2..32767,
     /// max_layers >= 1, ef_construction >= 1, ef_search >= 1).
     InvalidConfig,
+    /// A vector contains NaN or an infinite value.
+    InvalidVector,
 };
 
 /// Configuration for the HNSW index.
@@ -81,6 +83,10 @@ fn candidateMaxOrder(_: void, a: Candidate, b: Candidate) std.math.Order {
 
 const MinHeap = std.PriorityQueue(Candidate, void, candidateMinOrder);
 const MaxHeap = std.PriorityQueue(Candidate, void, candidateMaxOrder);
+
+fn checkVector(vector: []const f32) HnswError!void {
+    for (vector) |v| if (!std.math.isFinite(v)) return HnswError.InvalidVector;
+}
 
 /// A node in the HNSW graph. Internal representation.
 pub const Node = struct {
@@ -230,7 +236,8 @@ pub const Hnsw = struct {
     /// Insert a vector into the index with the given user-defined id.
     ///
     /// The vector is copied; the caller retains ownership of the input.
-    /// Returns `DimensionMismatch` if `vector.len != self.dim`.
+    /// Returns `DimensionMismatch` if `vector.len != self.dim` and
+    /// `InvalidVector` if a value is not finite.
     ///
     /// If an error occurs during graph construction (OOM), the node may
     /// be partially connected. The index remains safe to use and `deinit`
@@ -251,6 +258,7 @@ pub const Hnsw = struct {
         }
 
         if (vector.len != self.dim) return HnswError.DimensionMismatch;
+        try checkVector(vector);
         self.rw_lock.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rw_lock.unlock(std.Io.Threaded.global_single_threaded.io());
         try self.insertUnlocked(id, vector);
@@ -265,7 +273,8 @@ pub const Hnsw = struct {
     /// benefits from parallelized distance computations in `searchLayer`.
     ///
     /// `ids` and `vectors` must have the same length. Each element of
-    /// `vectors` must have length `self.dim`.
+    /// `vectors` must have length `self.dim`. All vectors are checked
+    /// before the first is inserted.
     pub fn batchInsert(self: *Hnsw, ids: []const u64, vectors: []const []const f32) !void {
         // The bulk-build entry point — emit a single `hnsw.build` span
         // for the whole batch rather than one per inner insert. Inner
@@ -282,6 +291,10 @@ pub const Hnsw = struct {
         }
 
         if (ids.len != vectors.len) return HnswError.DimensionMismatch;
+        for (vectors) |vec| {
+            if (vec.len != self.dim) return HnswError.DimensionMismatch;
+            try checkVector(vec);
+        }
         self.rw_lock.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.rw_lock.unlock(std.Io.Threaded.global_single_threaded.io());
         for (ids, vectors) |id, vec| {
@@ -385,7 +398,8 @@ pub const Hnsw = struct {
     ///
     /// Returns a caller-owned slice of `SearchResult` sorted by ascending distance.
     /// Free the returned slice with `self.allocator.free(results)`.
-    /// Returns `DimensionMismatch` if `query.len != self.dim`.
+    /// Returns `DimensionMismatch` if `query.len != self.dim` and
+    /// `InvalidVector` if a value is not finite.
     ///
     /// Thread safety: acquires a shared read lock. Multiple concurrent
     /// `knnSearch` calls may proceed in parallel; they will block only
@@ -420,6 +434,7 @@ pub const Hnsw = struct {
         }
 
         if (query.len != self.dim) return HnswError.DimensionMismatch;
+        try checkVector(query);
         // Cast away const for RwLock (the lock protects structural mutation,
         // knnSearch only reads).
         const mutable_self: *Hnsw = @constCast(self);
@@ -607,8 +622,9 @@ pub const Hnsw = struct {
             // Phase 2: Compute distances — parallel via thread_pool for large batches.
             if (unvisited_count > parallel_distance_threshold) {
                 // Chunk the work into at most MAX_CHUNKS slices and submit as a batch.
-                const n_chunks = @min(unvisited_count, MAX_CHUNKS);
-                const chunk_size = (unvisited_count + n_chunks - 1) / n_chunks;
+                // Rounding the size up can need fewer chunks than MAX_CHUNKS.
+                const chunk_size = std.math.divCeil(usize, unvisited_count, MAX_CHUNKS) catch unreachable;
+                const n_chunks = std.math.divCeil(usize, unvisited_count, chunk_size) catch unreachable;
 
                 var chunk_ctxs: [MAX_CHUNKS]DistChunkCtx = undefined;
                 var batch_tasks: [MAX_CHUNKS]tp.BatchTask = undefined;
@@ -893,4 +909,52 @@ test "Hnsw randomLevel stays in bounds" {
 test "fips-exempt annotation present on HNSW level PRNG site" {
     const src = @embedFile("hnsw.zig");
     try std.testing.expect(std.mem.indexOf(u8, src, "fips-exempt: non-security — HNSW layer assignment") != null);
+}
+
+fn fillRandom(index: *Hnsw, n: usize) !void {
+    var prng = std.Random.DefaultPrng.init(7);
+    const vec = try std.testing.allocator.alloc(f32, index.dim);
+    defer std.testing.allocator.free(vec);
+    for (0..n) |id| {
+        for (vec) |*v| v.* = prng.random().float(f32);
+        try index.insert(id, vec);
+    }
+}
+
+test "every number of connections can be searched" {
+    // The first nodes are all connected with each other, so a search meets
+    // every number of neighbors up to 2 * m.
+    for ([_]u16{ 33, 64 }) |m| {
+        var index = try Hnsw.init(std.testing.allocator, 4, .euclidean, .{ .m = m, .ef_construction = 140 });
+        defer index.deinit();
+        try fillRandom(&index, 2 * @as(usize, m) + 4);
+        const found = try index.knnSearch(&.{ 0.5, 0.5, 0.5, 0.5 }, 10);
+        defer std.testing.allocator.free(found);
+        try std.testing.expectEqual(10, found.len);
+    }
+}
+
+test "values that are not finite are refused" {
+    var index = try Hnsw.init(std.testing.allocator, 2, .euclidean, .{});
+    defer index.deinit();
+    try fillRandom(&index, 20);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        try std.testing.expectError(error.InvalidVector, index.insert(99, &.{ 1.0, bad }));
+        try std.testing.expectError(error.InvalidVector, index.knnSearch(&.{ bad, 1.0 }, 3));
+        try std.testing.expectError(error.InvalidVector, index.batchInsert(&.{ 98, 99 }, &.{ &.{ 1.0, 1.0 }, &.{ bad, 1.0 } }));
+    }
+    try std.testing.expectEqual(20, index.count());
+}
+
+test "large finite values have an order in every metric" {
+    const big = std.math.floatMax(f32);
+    for (std.enums.values(DistanceMetric)) |metric| {
+        var index = try Hnsw.init(std.testing.allocator, 2, metric, .{});
+        defer index.deinit();
+        try fillRandom(&index, 20);
+        for ([_][2]f32{ .{ big, -big }, .{ -big, big }, .{ big, big }, .{ 0, 0 } }, 100..) |v, id| try index.insert(id, &v);
+        const found = try index.knnSearch(&.{ big, big }, 24);
+        defer std.testing.allocator.free(found);
+        for (found) |r| try std.testing.expect(!std.math.isNan(r.distance));
+    }
 }

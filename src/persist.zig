@@ -68,8 +68,13 @@ pub const PersistError = error{
     NodeCountTooLarge,
 };
 
-/// Serialize an HNSW index to the given writer.
+/// Serialize an HNSW index to the given writer. Holds the shared lock of the
+/// index, so inserts wait until it returns.
 pub fn save(index: *const Hnsw, writer: *Writer) !void {
+    const lock = &@constCast(index).rw_lock;
+    lock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer lock.unlockShared(std.Io.Threaded.global_single_threaded.io());
+
     // Header
     try writer.writeAll(&MAGIC);
     try writeU32(writer, FORMAT_VERSION);
@@ -168,11 +173,10 @@ pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
         }
         nodes.deinit(allocator);
     }
-    try nodes.ensureTotalCapacity(allocator, node_count);
-
+    // The list grows with the data: the declared number is not trusted.
     for (0..node_count) |_| {
-        const node = try loadNode(allocator, reader, dim, max_layers, node_count);
-        nodes.appendAssumeCapacity(node);
+        try nodes.ensureUnusedCapacity(allocator, 1);
+        nodes.appendAssumeCapacity(try loadNode(allocator, reader, dim, max_layers, node_count));
     }
 
     const m_float: f64 = @floatFromInt(config.m);
@@ -216,8 +220,7 @@ fn loadNode(allocator: Allocator, reader: *Reader, dim: u32, max_layers: u8, nod
 
     const vec = try allocator.alloc(f32, dim);
     errdefer allocator.free(vec);
-    const raw_bytes = try reader.take(dim * @sizeOf(f32));
-    @memcpy(std.mem.sliceAsBytes(vec), raw_bytes);
+    try reader.readSliceAll(std.mem.sliceAsBytes(vec));
 
     for (vec) |v| {
         if (std.math.isNan(v) or std.math.isInf(v)) return PersistError.InvalidVector;
@@ -242,6 +245,8 @@ fn loadConnections(allocator: Allocator, reader: *Reader, level: u8, node_count:
 
     for (conns) |*conn| {
         const conn_count = try readU32(reader);
+        // A node is connected to another one at most once per layer.
+        if (conn_count >= node_count and conn_count > 0) return PersistError.InvalidNeighborIndex;
         try conn.ensureTotalCapacity(allocator, conn_count);
         for (0..conn_count) |_| {
             const neighbor = try readU32(reader);
@@ -425,4 +430,42 @@ test "load rejects invalid entry_point" {
     _ = buildTestHeader(&buf, .{ .node_count = 0, .entry_point = 5 });
     var r = Reader.fixed(&buf);
     try std.testing.expectError(PersistError.InvalidEntryPoint, load(std.testing.allocator, &r));
+}
+
+test "load reads vectors larger than the buffer of the reader" {
+    const a = std.testing.allocator;
+    var index = try Hnsw.init(a, 300, .euclidean, .{});
+    defer index.deinit();
+    const vec = [_]f32{0.5} ** 300;
+    try index.insert(7, &vec);
+    var out: Writer.Allocating = .init(a);
+    defer out.deinit();
+    try save(&index, &out.writer);
+
+    var fixed = Reader.fixed(out.written());
+    var buffer: [64]u8 = undefined;
+    var limited = fixed.limited(.unlimited, &buffer);
+    var loaded = try load(a, &limited.interface);
+    defer loaded.deinit();
+    try std.testing.expectEqualSlices(f32, &vec, loaded.nodes.items[0].vector);
+}
+
+test "load does not reserve memory for declared numbers" {
+    var buf: [128]u8 = undefined;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    // Ten million nodes without data.
+    var r = Reader.fixed(buf[0..buildTestHeader(&buf, .{ .node_count = 10_000_000, .entry_point = 0 })]);
+    try std.testing.expectError(error.EndOfStream, load(failing.allocator(), &r));
+    try std.testing.expect(failing.allocated_bytes < 1 << 20);
+
+    // One node with more connections than there are nodes.
+    var w = Writer.fixed(&buf);
+    w.end = buildTestHeader(&buf, .{ .node_count = 1, .entry_point = 0 });
+    try writeU64(&w, 1);
+    try w.writeByte(0);
+    try w.splatByteAll(0, 2 * @sizeOf(f32));
+    try writeU32(&w, 100_000_000);
+    r = Reader.fixed(w.buffered());
+    try std.testing.expectError(PersistError.InvalidNeighborIndex, load(failing.allocator(), &r));
+    try std.testing.expect(failing.allocated_bytes < 1 << 20);
 }
