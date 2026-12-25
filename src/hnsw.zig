@@ -35,6 +35,10 @@ pub const HnswError = error{
     InvalidConfig,
     /// A vector contains NaN or an infinite value.
     InvalidVector,
+    /// No node has the ID.
+    IdNotFound,
+    /// Several nodes have the ID.
+    DuplicateId,
 };
 
 /// Configuration for the HNSW index.
@@ -245,6 +249,9 @@ pub const Hnsw = struct {
     ///
     /// If it fails (OOM), the index is unchanged.
     ///
+    /// IDs are not checked: a search returns each vector that was inserted with
+    /// the same ID. Use `replace` to change the vector of an ID.
+    ///
     /// Thread safety: acquires an exclusive write lock. Concurrent
     /// `knnSearch` calls will block until insertion completes.
     pub fn insert(self: *Hnsw, id: u64, vector: []const f32) !void {
@@ -314,7 +321,7 @@ pub const Hnsw = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const new_level = self.randomLevel();
-        const plan = try links.plan(self, arena.allocator(), vector, new_level);
+        const plan = try links.plan(self, arena.allocator(), vector, new_level, links.NONE);
 
         // Everything that can fail comes before the first change.
         var node = try self.createNode(id, vector, new_level);
@@ -339,6 +346,38 @@ pub const Hnsw = struct {
         const connections = try self.allocator.alloc(std.ArrayListUnmanaged(u32), @as(usize, level) + 1);
         for (connections) |*c| c.* = .empty;
         return .{ .id = id, .vector = copy, .level = level, .connections = connections };
+    }
+
+    /// Give the node with this ID a new vector. The index does not grow, and
+    /// searches no longer find the old vector.
+    ///
+    /// Returns `IdNotFound` if no node has the ID, and `DuplicateId` if several
+    /// have it. The ID is looked up in a walk over all nodes. If it fails, the
+    /// node keeps its old vector. Takes the write lock.
+    pub fn replace(self: *Hnsw, id: u64, vector: []const f32) !void {
+        if (vector.len != self.dim) return HnswError.DimensionMismatch;
+        try checkVector(vector);
+        self.rw_lock.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.rw_lock.unlock(std.Io.Threaded.global_single_threaded.io());
+
+        var found: ?u32 = null;
+        for (self.nodes.items, 0..) |node, i| {
+            if (node.id != id) continue;
+            if (found != null) return HnswError.DuplicateId;
+            found = @intCast(i);
+        }
+        const index = found orelse return HnswError.IdNotFound;
+        const node = &self.nodes.items[index];
+        if (self.nodes.items.len == 1) return @memcpy(node.vector, vector);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        try links.releaseChildren(self, arena.allocator(), index);
+        const plan = try links.plan(self, arena.allocator(), vector, node.level, index);
+        try links.reserve(self, node, plan);
+        links.disconnect(self, index);
+        @memcpy(node.vector, vector);
+        links.connect(self, index, plan);
     }
 
     /// Connect all nodes that a search cannot reach, and return how many there

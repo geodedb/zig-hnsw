@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Hnsw.reconnect` connects the nodes of a loaded index that a search cannot reach, and
   returns how many there were (SONNY-8475).
+- `Hnsw.replace` gives the node with an ID a new vector. `insert` still accepts an ID that is
+  in the index and keeps both vectors (SONNY-8475).
 
 ### Changed
 

@@ -96,44 +96,57 @@ fn shrink(index: *Hnsw, node: u32, layer: usize, scratch: []Candidate) void {
     list.shrinkRetainingCapacity(kept);
 }
 
-/// A node with room for a child: `from` or one of its descendants.
-fn roomBelow(index: *const Hnsw, temp: Allocator, from: u32) !u32 {
+/// A node with room for a child: `from`, or a node below it that is reached
+/// through the closest child each time. Not `except`, which has no children
+/// itself or is about to lose them.
+fn roomBelow(index: *const Hnsw, vector: []const f32, from: u32, except: u32) u32 {
     const nodes = index.nodes.items;
-    var queue: std.ArrayListUnmanaged(u32) = .empty;
-    try queue.append(temp, from);
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        const node = queue.items[i];
-        if (treeLinks(index, node) < index.config.m0()) return node;
+    var node = from;
+    while (treeLinks(index, node) >= index.config.m0()) {
+        var best: Candidate = .{ .index = NONE, .dist = std.math.inf(f32) };
         for (nodes[node].connections[0].items) |other| {
-            if (nodes[other].parent == node) try queue.append(temp, other);
+            if (nodes[other].parent != node or other == except) continue;
+            const c: Candidate = .{ .index = other, .dist = dist.compute(index.metric, vector, nodes[other].vector) };
+            if (best.index == NONE or closer({}, c, best)) best = c;
         }
+        // m0 is at least 4: beside its parent and `except` there is a child.
+        node = best.index;
     }
+    return node;
 }
 
 /// The closest of the found nodes with room for a child.
-fn chooseParent(index: *const Hnsw, temp: Allocator, found: []const Candidate) !u32 {
+fn chooseParent(index: *const Hnsw, vector: []const f32, found: []const Candidate, except: u32) u32 {
     for (found) |c| {
         if (treeLinks(index, c.index) < index.config.m0()) return c.index;
     }
-    return roomBelow(index, temp, found[0].index);
+    return roomBelow(index, vector, found[0].index, except);
 }
 
 /// Find the neighbors for a vector on the layers up to `level`. Allocates in
-/// `temp` and does not change the graph.
-pub fn plan(index: *const Hnsw, temp: Allocator, vector: []const f32, level: u8) !Plan {
+/// `temp` and does not change the graph. `self` is the node that gets the
+/// vector if it is in the graph already, without children, else NONE.
+pub fn plan(index: *const Hnsw, temp: Allocator, vector: []const f32, level: u8, self: u32) !Plan {
     if (index.entry_point == null) return .{};
     const top = @min(level, index.max_level);
     var result: Plan = .{
         .layers = try temp.alloc([]Candidate, @as(usize, top) + 1),
         .scratch = try temp.alloc(Candidate, index.config.m0() + 1),
     };
+    @memset(result.layers, &.{});
     var entries = try index.descend(temp, vector, top);
     var layer: usize = result.layers.len;
     while (layer > 0) {
         layer -= 1;
-        const found = try index.searchLayer(temp, vector, entries, index.config.ef_construction, @intCast(layer));
-        if (layer == 0) result.parent = try chooseParent(index, temp, found);
+        var found = try index.searchLayer(temp, vector, entries, index.config.ef_construction, @intCast(layer));
+        for (found, 0..) |c, i| if (c.index == self) {
+            std.mem.copyForwards(Candidate, found[i..], found[i + 1 ..]);
+            found.len -= 1;
+            break;
+        };
+        // Without another node on this layer, or without another one found.
+        if (found.len == 0 and layer != 0) continue;
+        if (layer == 0) result.parent = if (found.len == 0) index.nodes.items[self].parent else chooseParent(index, vector, found, self);
         result.layers[layer] = try select(index, temp, vector, found, result.parent, layer);
 
         const next = try temp.alloc(u32, result.layers[layer].len);
@@ -178,9 +191,70 @@ pub fn connect(index: *Hnsw, node: u32, planned: Plan) void {
     for (planned.layers, 0..) |chosen, layer| for (chosen) |c| {
         nodes[node].connections[layer].appendAssumeCapacity(c.index);
         const back = &nodes[c.index].connections[layer];
+        // A node that got a new vector can still be in the lists of others.
+        if (std.mem.indexOfScalar(u32, back.items, node) != null) continue;
         back.appendAssumeCapacity(node);
         if (back.items.len > limit(index, layer)) shrink(index, c.index, layer, planned.scratch);
     };
+}
+
+fn removeLink(index: *Hnsw, node: u32, other: u32) void {
+    const list = &index.nodes.items[node].connections[0];
+    _ = list.swapRemove(std.mem.indexOfScalar(u32, list.items, other) orelse return);
+}
+
+/// Give the children of a node other parents: its own parent, or a sibling
+/// that has one already. Each step leaves a complete tree, also if a later one
+/// fails.
+pub fn releaseChildren(index: *Hnsw, temp: Allocator, node: u32) !void {
+    const nodes = index.nodes.items;
+    var children: std.ArrayListUnmanaged(Candidate) = .empty;
+    for (nodes[node].connections[0].items) |other| {
+        if (nodes[other].parent == node) try children.append(temp, .{ .index = other, .dist = 0 });
+    }
+    if (children.items.len == 0) return;
+
+    var placed: std.ArrayListUnmanaged(Candidate) = .empty;
+    try placed.ensureTotalCapacity(temp, children.items.len + 1);
+    var waiting = children.items;
+    if (nodes[node].parent == NONE) {
+        // The first child becomes the root of the tree.
+        nodes[waiting[0].index].parent = NONE;
+        nodes[node].parent = waiting[0].index;
+        placed.appendAssumeCapacity(waiting[0]);
+        waiting = waiting[1..];
+    } else placed.appendAssumeCapacity(.{ .index = nodes[node].parent, .dist = 0 });
+
+    const scratch = try temp.alloc(Candidate, index.config.m0() + 1);
+    for (waiting) |c| {
+        const child = c.index;
+        for (placed.items) |*other| other.dist = between(index, child, other.index);
+        std.mem.sortUnstable(Candidate, placed.items, {}, closer);
+        const parent = chooseParent(index, nodes[child].vector, placed.items, node);
+        for ([_]u32{ parent, child }) |n| try nodes[n].connections[0].ensureUnusedCapacity(index.allocator, 1);
+        removeLink(index, child, node);
+        removeLink(index, node, child);
+        nodes[child].parent = parent;
+        addLink(index, parent, child, scratch);
+        addLink(index, child, parent, scratch);
+        placed.appendAssumeCapacity(c);
+    }
+}
+
+/// Take a node without children out of the tree, and drop its connections.
+pub fn disconnect(index: *Hnsw, node: u32) void {
+    const nodes = index.nodes.items;
+    if (nodes[node].parent != NONE) removeLink(index, nodes[node].parent, node);
+    nodes[node].parent = NONE;
+    for (nodes[node].connections) |*list| list.clearRetainingCapacity();
+}
+
+/// Add one connection on layer 0. There has to be room in the list.
+fn addLink(index: *Hnsw, node: u32, other: u32, scratch: []Candidate) void {
+    const list = &index.nodes.items[node].connections[0];
+    if (std.mem.indexOfScalar(u32, list.items, other) != null) return;
+    list.appendAssumeCapacity(other);
+    if (list.items.len > index.config.m0()) shrink(index, node, 0, scratch);
 }
 
 /// Number of nodes that no path on layer 0 leads to from the entry point.
@@ -209,8 +283,7 @@ fn adopt(index: *Hnsw, parent: u32, child: u32, scratch: []Candidate) !void {
     if (!known) try list.ensureUnusedCapacity(index.allocator, 1);
     node.parent = parent;
     if (known) return;
-    list.appendAssumeCapacity(parent);
-    if (list.items.len > index.config.m0()) shrink(index, child, 0, scratch);
+    addLink(index, child, parent, scratch);
 }
 
 /// Give a parent to each node that connections lead to from the entry point.
@@ -259,7 +332,7 @@ pub fn rebuild(index: *Hnsw, temp: Allocator) !void {
     for (nodes, 0..) |*node, i| {
         if (done.isSet(i)) continue;
         _ = arena.reset(.retain_capacity);
-        const planned = try plan(index, arena.allocator(), node.vector, node.level);
+        const planned = try plan(index, arena.allocator(), node.vector, node.level, NONE);
         try reserve(index, node, planned);
         connect(index, @intCast(i), planned);
     }

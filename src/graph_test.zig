@@ -171,3 +171,67 @@ test "graph: reconnect finds the nodes that cannot be reached" {
     for (300..400) |i| try index.insert(i, &vector(.duplicates, prng.random(), i));
     try expectConnected(&index);
 }
+
+test "graph: replace changes the vector of an ID" {
+    for (std.enums.values(Data)) |data| for ([_]u16{ 2, 5, 16 }) |m| {
+        var index = try Hnsw.init(a, DIM, .euclidean, .{ .m = m, .ef_construction = 40, .ef_search = 200 });
+        defer index.deinit();
+        try fill(&index, data, 200);
+        var prng = std.Random.DefaultPrng.init(3);
+        // Every node once, the entry point and the first node among them.
+        for (0..200) |i| {
+            var v = vector(data, prng.random(), i);
+            v[0] += 100;
+            try index.replace(i, &v);
+            if (i % 20 == 0) try expectConnected(&index);
+            const found = try index.knnSearch(&v, 200);
+            defer a.free(found);
+            try testing.expectEqual(200, found.len);
+            const distance = for (found) |f| {
+                if (f.id == i) break f.distance;
+            } else return error.TestUnexpectedResult;
+            try testing.expectEqual(0, distance);
+        }
+        try expectConnected(&index);
+        try testing.expectEqual(200, index.count());
+    };
+}
+
+test "graph: replace refuses unknown and repeated IDs" {
+    var index = try Hnsw.init(a, DIM, .euclidean, .{});
+    defer index.deinit();
+    try index.insert(1, &.{ 1, 1, 1, 1 });
+    try testing.expectError(error.IdNotFound, index.replace(2, &.{ 2, 2, 2, 2 }));
+    try testing.expectError(error.DimensionMismatch, index.replace(1, &.{2}));
+    try testing.expectError(error.InvalidVector, index.replace(1, &.{ 2, 2, 2, std.math.nan(f32) }));
+    try index.replace(1, &.{ 3, 3, 3, 3 });
+    try testing.expectEqual(3, index.nodes.items[0].vector[0]);
+    try index.insert(1, &.{ 4, 4, 4, 4 });
+    try testing.expectError(error.DuplicateId, index.replace(1, &.{ 2, 2, 2, 2 }));
+}
+
+test "graph: a replace without memory keeps the old vector" {
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var index = try Hnsw.init(failing.allocator(), DIM, .euclidean, .{ .m = 2 });
+    defer index.deinit();
+    try fill(&index, .clusters, 100);
+    var failures: usize = 0;
+    var prng = std.Random.DefaultPrng.init(1);
+    for (0..100) |i| {
+        const v = vector(.random, prng.random(), i);
+        var step: usize = 0;
+        while (true) : (step += 1) {
+            const old = index.nodes.items[i].vector[0..DIM].*;
+            failing.fail_index = failing.alloc_index + step;
+            const result = index.replace(i, &v);
+            failing.fail_index = std.math.maxInt(usize);
+            if (result) |_| break else |err| {
+                failures += 1;
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expectEqual(old, index.nodes.items[i].vector[0..DIM].*);
+                try expectConnected(&index);
+            }
+        }
+    }
+    try testing.expect(failures > 40);
+}
