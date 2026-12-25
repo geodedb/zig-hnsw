@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `persist.save` returns `NodeCountTooLarge` for an index that `load` would refuse
   (SONNY-8475).
 - Inserts after `persist.load` no longer repeat the levels of the first nodes (SONNY-8475).
+- `knnSearch` returns more than 65,535 results if they are requested (SONNY-8475).
+- Cosine distance of vectors with very small or very large values (SONNY-8475).
+- `count` takes the shared lock, so it waits for a running insert (SONNY-8475).
 - An insert that fails leaves the index unchanged (SONNY-8475).
 
 - `m` above 32: distances of 65 to 125 neighbors are split correctly (SONNY-8475).

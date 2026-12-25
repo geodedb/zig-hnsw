@@ -55,9 +55,26 @@ fn cosine(a: []const f32, b: []const f32) f32 {
         na += av * av;
         nb += bv * bv;
     }
-    const denom = @sqrt(na) * @sqrt(nb);
-    if (denom == 0) return 1.0;
-    return 1.0 - dot / denom;
+    // Squares outside this range are rounded or overflow in f32.
+    const in_range = @min(na, nb) > 1e-28 and @max(na, nb) < 1e28;
+    if (!in_range) return cosineWide(a, b);
+    return 1.0 - dot / (@sqrt(na) * @sqrt(nb));
+}
+
+/// Cosine distance in f64, which holds the square of every f32.
+fn cosineWide(a: []const f32, b: []const f32) f32 {
+    var dot: f64 = 0;
+    var na: f64 = 0;
+    var nb: f64 = 0;
+    for (a, b) |x, y| {
+        const av: f64 = x;
+        const bv: f64 = y;
+        dot += av * bv;
+        na += av * av;
+        nb += bv * bv;
+    }
+    if (na == 0 or nb == 0) return 1.0;
+    return @floatCast(1.0 - dot / (@sqrt(na) * @sqrt(nb)));
 }
 
 fn dotProduct(a: []const f32, b: []const f32) f32 {
@@ -135,4 +152,14 @@ test "DistanceMetric enum backing values" {
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(DistanceMetric.cosine));
     try std.testing.expectEqual(@as(u8, 2), @intFromEnum(DistanceMetric.dot_product));
     try std.testing.expectEqual(@as(u8, 3), @intFromEnum(DistanceMetric.manhattan));
+}
+
+test "cosine distance of very small and very large vectors" {
+    for ([_]f32{ 1e-45, 1e-38, 1e-30, 1e-20, 1e20, 3e38 }) |size| {
+        const a = [_]f32{ size, size };
+        const b = [_]f32{ size, -size };
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), compute(.cosine, &a, &a), 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), compute(.cosine, &a, &b), 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), compute(.cosine, &a, &.{ 1, 1 }), 1e-6);
+    }
 }

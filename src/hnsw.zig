@@ -212,6 +212,9 @@ pub const Hnsw = struct {
 
     /// Number of vectors currently in the index.
     pub fn count(self: *const Hnsw) u32 {
+        const lock = &@constCast(self).rw_lock;
+        lock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer lock.unlockShared(std.Io.Threaded.global_single_threaded.io());
         return @intCast(self.nodes.items.len);
     }
 
@@ -905,6 +908,49 @@ test "large finite values have an order in every metric" {
         for ([_][2]f32{ .{ big, -big }, .{ -big, big }, .{ big, big }, .{ 0, 0 } }, 100..) |v, id| try index.insert(id, &v);
         const found = try index.knnSearch(&.{ big, big }, 24);
         defer std.testing.allocator.free(found);
-        for (found) |r| try std.testing.expect(!std.math.isNan(r.distance));
+        try std.testing.expectEqual(24, found.len);
+        for (found[1..], found[0..23]) |r, before| try std.testing.expect(before.distance <= r.distance);
+        // The vector itself, or for cosine one with the same direction.
+        for (found) |r| {
+            if (r.id == 102) try std.testing.expectEqual(found[0].distance, r.distance);
+        }
     }
+}
+
+test "more results than 65535 can be requested" {
+    var index = try Hnsw.init(std.testing.allocator, 1, .euclidean, .{ .m = 2 });
+    defer index.deinit();
+    // A chain, which is faster to build than with `insert`.
+    const n = 66_000;
+    for (0..n) |id| {
+        const node = try index.nodes.addOne(index.allocator);
+        node.* = try index.createNode(id, &.{@floatFromInt(id)}, 0);
+        if (id > 0) try node.connections[0].append(index.allocator, @intCast(id - 1));
+        if (id + 1 < n) try node.connections[0].append(index.allocator, @intCast(id + 1));
+    }
+    index.entry_point = 0;
+    for ([_]u32{ n, std.math.maxInt(u32) }) |k| {
+        const found = try index.knnSearch(&.{0}, k);
+        defer std.testing.allocator.free(found);
+        try std.testing.expectEqual(n, found.len);
+    }
+}
+
+test "count waits for a running insert" {
+    var index = try Hnsw.init(std.testing.allocator, 1, .euclidean, .{});
+    defer index.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    index.rw_lock.lockUncancelable(io);
+    var counted = std.atomic.Value(u32).init(99);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(i: *const Hnsw, out: *std.atomic.Value(u32)) void {
+            out.store(i.count(), .release);
+        }
+    }.run, .{ &index, &counted });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const early = counted.load(.acquire);
+    index.rw_lock.unlock(io);
+    thread.join();
+    try std.testing.expectEqual(99, early);
+    try std.testing.expectEqual(0, counted.load(.acquire));
 }
