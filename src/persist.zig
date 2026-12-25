@@ -8,11 +8,11 @@
 //! so snapshots are portable across little-endian platforms sharing
 //! the same IEEE 754 float representation.
 //!
-//! ## Binary Format (version 1)
+//! ## Binary Format (version 2)
 //!
 //! Header (27 bytes):
 //!   magic:            [4]u8    "HNSW"
-//!   version:          u32 LE   1
+//!   version:          u32 LE   2
 //!   dim:              u32 LE   vector dimension
 //!   metric:           u8       DistanceMetric enum value
 //!   m:                u16 LE   max connections per layer
@@ -33,11 +33,20 @@
 //!   per layer (0..level):
 //!     conn_count:     u32 LE   number of connections
 //!     connections:    [conn_count]u32 LE  neighbor indices
+//!
+//! Trailer (8 bytes):
+//!   checksum:         u64 LE   xxHash64 (seed 0) of everything before it
+//!
+//! Version 1 is the same without the trailer. It can still be read, but not
+//! every damage is noticed, and its graph can have nodes that a search cannot
+//! reach: call `Hnsw.reconnect` after loading it. `save` writes version 2,
+//! which releases up to 0.1.20 refuse with `UnsupportedVersion`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tp = @import("thread_pool");
 const hnsw_mod = @import("hnsw.zig");
+const links = @import("links.zig");
 const Hnsw = hnsw_mod.Hnsw;
 const Config = hnsw_mod.Config;
 const Node = hnsw_mod.Node;
@@ -47,11 +56,12 @@ const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
 
 const MAGIC = [4]u8{ 'H', 'N', 'S', 'W' };
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+const Checksum = std.hash.XxHash64;
 
 /// Maximum dimension accepted during load to prevent DoS.
 const MAX_DIM: u32 = 65536;
-/// Maximum node count accepted during load to prevent DoS.
+/// Maximum node count accepted during save and load to prevent DoS.
 const MAX_NODE_COUNT: u32 = 10_000_000;
 
 pub const PersistError = error{
@@ -66,14 +76,53 @@ pub const PersistError = error{
     InvalidNeighborIndex,
     InvalidVector,
     NodeCountTooLarge,
+    TooManyConnections,
+    ChecksumMismatch,
+};
+
+/// Writes to `writer` and computes the checksum.
+const Output = struct {
+    writer: *Writer,
+    checksum: Checksum = .init(0),
+
+    fn writeAll(self: *Output, bytes: []const u8) !void {
+        self.checksum.update(bytes);
+        try self.writer.writeAll(bytes);
+    }
+
+    fn writeByte(self: *Output, byte: u8) !void {
+        try self.writeAll(&.{byte});
+    }
+};
+
+/// Reads from `reader`, with every buffer size, and computes the checksum.
+const Input = struct {
+    reader: *Reader,
+    checksum: Checksum = .init(0),
+
+    fn readAll(self: *Input, bytes: []u8) !void {
+        try self.reader.readSliceAll(bytes);
+        self.checksum.update(bytes);
+    }
+
+    fn takeByte(self: *Input) !u8 {
+        var byte: [1]u8 = undefined;
+        try self.readAll(&byte);
+        return byte[0];
+    }
 };
 
 /// Serialize an HNSW index to the given writer. Holds the shared lock of the
-/// index, so inserts wait until it returns.
-pub fn save(index: *const Hnsw, writer: *Writer) !void {
+/// index, so inserts wait until it returns. Returns `NodeCountTooLarge` before
+/// it writes anything if the index has more nodes than `load` accepts.
+pub fn save(index: *const Hnsw, out: *Writer) !void {
     const lock = &@constCast(index).rw_lock;
     lock.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
     defer lock.unlockShared(std.Io.Threaded.global_single_threaded.io());
+
+    if (index.nodes.items.len > MAX_NODE_COUNT) return PersistError.NodeCountTooLarge;
+    var output: Output = .{ .writer = out };
+    const writer = &output;
 
     // Header
     try writer.writeAll(&MAGIC);
@@ -109,21 +158,27 @@ pub fn save(index: *const Hnsw, writer: *Writer) !void {
             }
         }
     }
-    try writer.flush();
+    try writeU64(writer, output.checksum.final());
+    try out.flush();
 }
 
 /// Deserialize an HNSW index from the given reader.
 ///
 /// The returned index owns all its memory through the provided allocator.
 /// Validates all indices, dimensions, and configuration to reject
-/// malformed or malicious snapshot files.
-pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
+/// malformed or malicious snapshot files. Bytes after the snapshot stay in
+/// the reader.
+pub fn load(allocator: Allocator, in: *Reader) !Hnsw {
+    var input: Input = .{ .reader = in };
+    const reader = &input;
+
     // Header
-    const magic_buf = try reader.takeArray(4);
-    if (!std.mem.eql(u8, magic_buf, &MAGIC)) return PersistError.InvalidMagic;
+    var magic: [4]u8 = undefined;
+    try reader.readAll(&magic);
+    if (!std.mem.eql(u8, &magic, &MAGIC)) return PersistError.InvalidMagic;
 
     const version = try readU32(reader);
-    if (version != FORMAT_VERSION) return PersistError.UnsupportedVersion;
+    if (version != 1 and version != FORMAT_VERSION) return PersistError.UnsupportedVersion;
 
     const dim = try readU32(reader);
     if (dim == 0 or dim > MAX_DIM) return PersistError.InvalidDimension;
@@ -160,7 +215,7 @@ pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
     // Validate entry_point
     if (entry_point) |ep| {
         if (ep >= node_count) return PersistError.InvalidEntryPoint;
-    }
+    } else if (node_count > 0) return PersistError.InvalidEntryPoint;
 
     const max_level = try reader.takeByte();
     if (node_count > 0 and max_level >= max_layers) return PersistError.InvalidMaxLevel;
@@ -176,10 +231,19 @@ pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
     // The list grows with the data: the declared number is not trusted.
     for (0..node_count) |_| {
         try nodes.ensureUnusedCapacity(allocator, 1);
-        nodes.appendAssumeCapacity(try loadNode(allocator, reader, dim, max_layers, node_count));
+        nodes.appendAssumeCapacity(try loadNode(allocator, reader, dim, config, node_count));
+    }
+    if (entry_point) |ep| {
+        if (nodes.items[ep].level != max_level) return PersistError.InvalidMaxLevel;
+    }
+    if (version != 1) {
+        const computed = input.checksum.final();
+        if (try readU64(reader) != computed) return PersistError.ChecksumMismatch;
     }
 
     const m_float: f64 = @floatFromInt(config.m);
+    var tree_memory = std.heap.ArenaAllocator.init(allocator);
+    defer tree_memory.deinit();
     const pool = try allocator.create(tp.ThreadPool);
     errdefer allocator.destroy(pool);
     // Match hnsw.zig: pin .work_stealing explicitly (see rationale there).
@@ -191,7 +255,11 @@ pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
         // this, registerSubmitter returns error.NoSubmitterSlots.
         .max_submitter_queues = 16,
     });
-    return Hnsw{
+    errdefer {
+        pool.shutdown(.drain, null) catch {};
+        pool.deinit();
+    }
+    var index: Hnsw = .{
         .allocator = allocator,
         .dim = dim,
         .metric = metric,
@@ -201,11 +269,15 @@ pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
         .max_level = max_level,
         .prng_mutex = std.Io.Mutex.init,
         // fips-exempt: non-security — restored HNSW layer-assignment PRNG (see hnsw.zig).
-        .prng = std.Random.DefaultPrng.init(seed),
+        // The node count makes the levels differ from those of the first nodes.
+        .prng = std.Random.DefaultPrng.init(seed ^ std.hash.int(@as(u64, node_count))),
         .level_mult = 1.0 / @log(m_float),
         .rw_lock = std.Io.RwLock.init,
         .pool = pool,
     };
+    errdefer nodes = index.nodes;
+    if (version != 1) try links.rebuild(&index, tree_memory.allocator());
+    return index;
 }
 
 // ============================================================================
@@ -213,25 +285,25 @@ pub fn load(allocator: Allocator, reader: *Reader) !Hnsw {
 // ============================================================================
 
 /// Read and validate a single node from the binary stream.
-fn loadNode(allocator: Allocator, reader: *Reader, dim: u32, max_layers: u8, node_count: u32) !Node {
+fn loadNode(allocator: Allocator, reader: *Input, dim: u32, config: Config, node_count: u32) !Node {
     const id = try readU64(reader);
     const level = try reader.takeByte();
-    if (level >= max_layers) return PersistError.InvalidNodeLevel;
+    if (level >= config.max_layers) return PersistError.InvalidNodeLevel;
 
     const vec = try allocator.alloc(f32, dim);
     errdefer allocator.free(vec);
-    try reader.readSliceAll(std.mem.sliceAsBytes(vec));
+    try reader.readAll(std.mem.sliceAsBytes(vec));
 
     for (vec) |v| {
         if (std.math.isNan(v) or std.math.isInf(v)) return PersistError.InvalidVector;
     }
 
-    const conns = try loadConnections(allocator, reader, level, node_count);
+    const conns = try loadConnections(allocator, reader, level, config, node_count);
     return .{ .id = id, .vector = vec, .level = level, .connections = conns };
 }
 
 /// Read and validate connection lists for all layers of a node.
-fn loadConnections(allocator: Allocator, reader: *Reader, level: u8, node_count: u32) ![]std.ArrayListUnmanaged(u32) {
+fn loadConnections(allocator: Allocator, reader: *Input, level: u8, config: Config, node_count: u32) ![]std.ArrayListUnmanaged(u32) {
     const num_layers: usize = @as(usize, level) + 1;
     const conns = try allocator.alloc(std.ArrayListUnmanaged(u32), num_layers);
     errdefer allocator.free(conns);
@@ -243,10 +315,11 @@ fn loadConnections(allocator: Allocator, reader: *Reader, level: u8, node_count:
         conn.deinit(allocator);
     };
 
-    for (conns) |*conn| {
+    for (conns, 0..) |*conn, layer| {
         const conn_count = try readU32(reader);
         // A node is connected to another one at most once per layer.
         if (conn_count >= node_count and conn_count > 0) return PersistError.InvalidNeighborIndex;
+        if (conn_count > if (layer == 0) config.m0() else config.m) return PersistError.TooManyConnections;
         try conn.ensureTotalCapacity(allocator, conn_count);
         for (0..conn_count) |_| {
             const neighbor = try readU32(reader);
@@ -261,37 +334,40 @@ fn loadConnections(allocator: Allocator, reader: *Reader, level: u8, node_count:
 // Serialization helpers
 // ============================================================================
 
-fn writeU16(writer: *Writer, value: u16) !void {
+fn writeU16(writer: anytype, value: u16) !void {
     var buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &buf, value, .little);
     try writer.writeAll(&buf);
 }
 
-fn writeU32(writer: *Writer, value: u32) !void {
+fn writeU32(writer: anytype, value: u32) !void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &buf, value, .little);
     try writer.writeAll(&buf);
 }
 
-fn writeU64(writer: *Writer, value: u64) !void {
+fn writeU64(writer: anytype, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &buf, value, .little);
     try writer.writeAll(&buf);
 }
 
-fn readU16(reader: *Reader) !u16 {
-    const buf = try reader.takeArray(2);
-    return std.mem.readInt(u16, buf, .little);
+fn readU16(reader: *Input) !u16 {
+    var buf: [2]u8 = undefined;
+    try reader.readAll(&buf);
+    return std.mem.readInt(u16, &buf, .little);
 }
 
-fn readU32(reader: *Reader) !u32 {
-    const buf = try reader.takeArray(4);
-    return std.mem.readInt(u32, buf, .little);
+fn readU32(reader: *Input) !u32 {
+    var buf: [4]u8 = undefined;
+    try reader.readAll(&buf);
+    return std.mem.readInt(u32, &buf, .little);
 }
 
-fn readU64(reader: *Reader) !u64 {
-    const buf = try reader.takeArray(8);
-    return std.mem.readInt(u64, buf, .little);
+fn readU64(reader: *Input) !u64 {
+    var buf: [8]u8 = undefined;
+    try reader.readAll(&buf);
+    return std.mem.readInt(u64, &buf, .little);
 }
 
 // ============================================================================

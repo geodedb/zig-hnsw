@@ -71,4 +71,5 @@ pub const SearchResult = hnsw.SearchResult;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("graph_test.zig");
+    _ = @import("persist_test.zig");
 }

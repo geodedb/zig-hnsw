@@ -14,12 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `persist.save` writes format version 2, which ends with a checksum. Version 1 can still be
+  read; earlier releases cannot read version 2 (SONNY-8475).
+- `persist.load` refuses a missing entry point, a highest level that is not the one of the entry
+  point, and more connections than `m` allows (SONNY-8475).
 - Neighbors are chosen for diversity instead of distance alone, and every node keeps a
   connection that leads to it on layer 0. The layers above are searched with a beam. Results
   can differ from those of earlier versions; nodes have fewer connections (SONNY-8475).
 
 ### Fixed
 
+- `persist.save` returns `NodeCountTooLarge` for an index that `load` would refuse
+  (SONNY-8475).
+- Inserts after `persist.load` no longer repeat the levels of the first nodes (SONNY-8475).
 - An insert that fails leaves the index unchanged (SONNY-8475).
 
 - `m` above 32: distances of 65 to 125 neighbors are split correctly (SONNY-8475).

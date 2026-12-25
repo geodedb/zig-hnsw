@@ -98,19 +98,43 @@ Higher `m` and `ef_construction` improve recall at the cost of memory and build 
 
 Persistence is **optional** and provided through the `persist` sub-module. Snapshots use a compact binary format with little-endian integers and native-endian floats.
 
+`save` writes one snapshot to a writer. To replace a file so that a crash leaves
+either the old or the new snapshot, write a temporary file, sync it, rename it,
+and sync the directory:
+
 ```zig
 const hnsw = @import("hnsw");
 
 // Save
-var file = try std.fs.cwd().createFile("index.hnsw", .{});
-defer file.close();
 var buf: [8192]u8 = undefined;
-var writer = file.writer(&buf);
+var atomic = try dir.createFileAtomic(io, "index.hnsw", .{ .replace = true });
+defer atomic.deinit(io);
+var writer = atomic.file.writer(io, &buf);
 try hnsw.persist.save(&index, &writer.interface);
+try atomic.file.sync(io);
+try atomic.replace(io);
+var synced_dir = try dir.openDir(io, ".", .{ .iterate = true });
+defer synced_dir.close(io);
+try (std.Io.File{ .handle = synced_dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
 
 // Load
-var loaded = try hnsw.persist.load(allocator, reader);
+const file = try dir.openFile(io, "index.hnsw", .{});
+defer file.close(io);
+var reader = file.reader(io, &buf);
+var loaded = try hnsw.persist.load(allocator, &reader.interface);
 defer loaded.deinit();
+```
+
+A snapshot (format version 2) ends with a checksum, and `load` returns
+`ChecksumMismatch` for a changed one. The checksum finds damage, not
+manipulation. Bytes after the snapshot stay in the reader. Releases up to 0.1.20
+write version 1 and cannot read version 2.
+
+Snapshots of version 1 can still be read. Their graph can have nodes that a
+search does not find. Connect them once after loading, then save again:
+
+```zig
+const lost = try loaded.reconnect(); // number of nodes that were not reachable
 ```
 
 ## Requirements
@@ -148,11 +172,10 @@ See the [docs](docs/) directory for detailed documentation.
 
 ## Observability
 
-hnsw ships an opt-in OpenTelemetry seam. Build with
-`-Dwith_otel=true` to compile in instrumentation; the default
-(`-Dwith_otel=false`) leaves every span site as a comptime no-op so
-the optimizer eliminates the entry/exit calls and the `otel`
-dependency is never fetched.
+hnsw has a seam for OpenTelemetry. It is switched off in this version
+(`enabled` in `src/observability.zig` is `false`): every span site is a comptime
+no-op, also with `-Dwith_otel=true`. The rest of this section describes what the
+seam does when it is switched on.
 
 Each public vector-index operation emits exactly one outer span per
 call, named `hnsw.{operation}` with the OpenTelemetry `db.*`
@@ -173,7 +196,7 @@ not instrumented -- it would be far too noisy.
 
 ```bash
 zig build test                   # default: -Dwith_otel=false (no-op)
-zig build test -Dwith_otel=true  # otel compiled in, spans emitted
+zig build test -Dwith_otel=true  # otel resolved, still a no-op
 ```
 
 When enabled, the consumer's process bootstrap calls
