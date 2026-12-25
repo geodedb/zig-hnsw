@@ -13,6 +13,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dist = @import("distance.zig");
+const links = @import("links.zig");
 const tp = @import("thread_pool");
 const observability = @import("observability");
 
@@ -68,7 +69,8 @@ pub const Config = struct {
 // Internal types
 // ============================================================================
 
-const Candidate = struct {
+/// Internal.
+pub const Candidate = struct {
     index: u32,
     dist: f32,
 };
@@ -96,6 +98,8 @@ pub const Node = struct {
     /// connections[layer] holds neighbor indices at that layer.
     /// Length is level + 1.
     connections: []std.ArrayListUnmanaged(u32),
+    /// Node that keeps a connection to this one on layer 0, see `links.zig`.
+    parent: u32 = links.NONE,
 
     /// Free all memory owned by this node.
     pub fn deinit(self: *Node, allocator: Allocator) void {
@@ -239,9 +243,7 @@ pub const Hnsw = struct {
     /// Returns `DimensionMismatch` if `vector.len != self.dim` and
     /// `InvalidVector` if a value is not finite.
     ///
-    /// If an error occurs during graph construction (OOM), the node may
-    /// be partially connected. The index remains safe to use and `deinit`
-    /// will free all memory, but search quality may be degraded.
+    /// If it fails (OOM), the index is unchanged.
     ///
     /// Thread safety: acquires an exclusive write lock. Concurrent
     /// `knnSearch` calls will block until insertion completes.
@@ -274,7 +276,8 @@ pub const Hnsw = struct {
     ///
     /// `ids` and `vectors` must have the same length. Each element of
     /// `vectors` must have length `self.dim`. All vectors are checked
-    /// before the first is inserted.
+    /// before the first is inserted. If memory runs out, the vectors before
+    /// the failing one stay in the index; `count` tells how many there are.
     pub fn batchInsert(self: *Hnsw, ids: []const u64, vectors: []const []const f32) !void {
         // The bulk-build entry point — emit a single `hnsw.build` span
         // for the whole batch rather than one per inner insert. Inner
@@ -308,90 +311,52 @@ pub const Hnsw = struct {
     fn insertUnlocked(self: *Hnsw, id: u64, vector: []const f32) !void {
         if (vector.len != self.dim) return HnswError.DimensionMismatch;
 
-        const new_level = self.randomLevel();
-
-        // Allocate node data with errdefer guards until ownership transfers
-        const new_idx = blk: {
-            const vec = try self.allocator.alloc(f32, self.dim);
-            errdefer self.allocator.free(vec);
-            @memcpy(vec, vector);
-
-            const num_layers: usize = @as(usize, new_level) + 1;
-            const conns = try self.allocator.alloc(std.ArrayListUnmanaged(u32), num_layers);
-            errdefer self.allocator.free(conns);
-            for (conns) |*c| {
-                c.* = .empty;
-            }
-
-            const idx: u32 = @intCast(self.nodes.items.len);
-            try self.nodes.append(self.allocator, .{
-                .id = id,
-                .vector = vec,
-                .level = new_level,
-                .connections = conns,
-            });
-            break :blk idx;
-        };
-
-        // First node becomes the entry point
-        if (self.entry_point == null) {
-            self.entry_point = new_idx;
-            self.max_level = new_level;
-            return;
-        }
-
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const temp = arena.allocator();
+        const new_level = self.randomLevel();
+        const plan = try links.plan(self, arena.allocator(), vector, new_level);
 
-        var current_ep = self.entry_point.?;
+        // Everything that can fail comes before the first change.
+        var node = try self.createNode(id, vector, new_level);
+        errdefer node.deinit(self.allocator);
+        try links.reserve(self, &node, plan);
+        try self.nodes.ensureUnusedCapacity(self.allocator, 1);
 
-        // Phase 1: Greedy descent from top layer down to new_level + 1
-        if (self.max_level > new_level) {
-            var lc: u8 = self.max_level;
-            while (lc > new_level) {
-                current_ep = self.greedyClosest(self.nodes.items[new_idx].vector, current_ep, lc);
-                if (lc == 0) break;
-                lc -= 1;
-            }
-        }
+        const new_idx: u32 = @intCast(self.nodes.items.len);
+        self.nodes.appendAssumeCapacity(node);
+        links.connect(self, new_idx, plan);
 
-        // Phase 2: Insert at layers min(new_level, max_level) down to 0
-        const top_layer = @min(new_level, self.max_level);
-        var eps: std.ArrayListUnmanaged(u32) = .empty;
-        try eps.append(temp, current_ep);
-
-        var lc: u8 = top_layer;
-        while (true) {
-            const neighbors = try self.searchLayer(temp, self.nodes.items[new_idx].vector, eps.items, self.config.ef_construction, lc);
-
-            const max_conn: u32 = if (lc == 0) self.config.m0() else self.config.m;
-            const n_selected = @min(neighbors.len, max_conn);
-            const selected = neighbors[0..n_selected];
-
-            // Connect new node to selected neighbors (bidirectional)
-            for (selected) |neighbor| {
-                try self.connectBidirectional(new_idx, neighbor.index, lc, max_conn);
-            }
-
-            // Use selected neighbors as entry points for the next layer down
-            eps.clearRetainingCapacity();
-            for (selected) |s| {
-                try eps.append(temp, s.index);
-            }
-            if (eps.items.len == 0) {
-                try eps.append(temp, current_ep);
-            }
-
-            if (lc == 0) break;
-            lc -= 1;
-        }
-
-        // Promote entry point if new node reaches a higher level
-        if (new_level > self.max_level) {
+        // The first node and one that reaches a higher level become the entry point.
+        if (self.entry_point == null or new_level > self.max_level) {
             self.entry_point = new_idx;
             self.max_level = new_level;
         }
+    }
+
+    fn createNode(self: *Hnsw, id: u64, vector: []const f32, level: u8) !Node {
+        const copy = try self.allocator.dupe(f32, vector);
+        errdefer self.allocator.free(copy);
+        const connections = try self.allocator.alloc(std.ArrayListUnmanaged(u32), @as(usize, level) + 1);
+        for (connections) |*c| c.* = .empty;
+        return .{ .id = id, .vector = copy, .level = level, .connections = connections };
+    }
+
+    /// Connect all nodes that a search cannot reach, and return how many there
+    /// were. An index that was built by this version has none; one that was
+    /// loaded from a snapshot of version 0.1.20 or older can have some, and
+    /// takes part in the guarantee only after this call.
+    ///
+    /// Takes the write lock. The time is that of a walk over all nodes, plus
+    /// that of an insert for each node that cannot be reached. If it fails
+    /// (OOM), some nodes stay unconnected, and it can be called again.
+    pub fn reconnect(self: *Hnsw) !u32 {
+        self.rw_lock.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.rw_lock.unlock(std.Io.Threaded.global_single_threaded.io());
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const unreachable_nodes = try links.countUnreachable(self, arena.allocator());
+        try links.rebuild(self, arena.allocator());
+        return unreachable_nodes;
     }
 
     /// Find the k nearest neighbors to the query vector.
@@ -418,7 +383,7 @@ pub const Hnsw = struct {
     /// amortizes descriptor-allocation CAS traffic across repeated
     /// searches on that thread. See `Hnsw.registerQueryThread`.
     pub fn knnSearch(self: *const Hnsw, query: []const f32, k: u32) ![]SearchResult {
-        // OUTER-call span only — `searchLayer` and `greedyClosest` are
+        // OUTER-call span only — `searchLayer` and `descend` are
         // inner traversal hot loops and must NOT be spanned (would be
         // far too noisy). Vector contents are intentionally never
         // published; query dimension and `k` are emitted as span
@@ -450,21 +415,11 @@ pub const Hnsw = struct {
         defer arena.deinit();
         const temp = arena.allocator();
 
-        var ep = self.entry_point.?;
-
-        // Greedy descent from top layer to layer 1
-        if (self.max_level > 0) {
-            var lc: u8 = self.max_level;
-            while (lc > 0) {
-                ep = self.greedyClosest(query, ep, lc);
-                lc -= 1;
-            }
-        }
+        const eps = try self.descend(temp, query, 0);
 
         // Beam search at layer 0
-        const ef: u16 = @max(self.config.ef_search, @as(u16, @intCast(@min(k, std.math.maxInt(u16)))));
-        const eps = [_]u32{ep};
-        const candidates = try self.searchLayer(temp, query, &eps, ef, 0);
+        const ef: usize = @min(@max(self.config.ef_search, k), self.nodes.items.len);
+        const candidates = try self.searchLayer(temp, query, eps, ef, 0);
 
         const n = @min(candidates.len, k);
         const results = try self.allocator.alloc(SearchResult, n);
@@ -493,38 +448,21 @@ pub const Hnsw = struct {
         return @intFromFloat(@min(@floor(raw), max_val));
     }
 
-    /// Greedy walk to find the single closest node at a given layer.
-    fn greedyClosest(self: *const Hnsw, query: []const f32, ep: u32, layer: u8) u32 {
-        var current = ep;
-        var best_dist = dist.compute(self.metric, query, self.nodes.items[current].vector);
+    /// Beam width on the layers above the one that is searched. A walk that
+    /// follows only the closest node ends in the wrong one of several clusters.
+    const DESCENT_EF = 32;
 
-        var improved = true;
-        while (improved) {
-            improved = false;
-            for (self.getConnections(current, layer)) |neighbor| {
-                const d = dist.compute(self.metric, query, self.nodes.items[neighbor].vector);
-                if (d < best_dist) {
-                    current = neighbor;
-                    best_dist = d;
-                    improved = true;
-                }
-            }
+    /// Search the layers above `layer`, and return where to start on it. Internal.
+    pub fn descend(self: *const Hnsw, temp: Allocator, query: []const f32, layer: u8) ![]const u32 {
+        var entries: []const u32 = try temp.dupe(u32, &.{self.entry_point.?});
+        var above = self.max_level;
+        while (above > layer) : (above -= 1) {
+            const found = try self.searchLayer(temp, query, entries, DESCENT_EF, above);
+            const next = try temp.alloc(u32, found.len);
+            for (next, found) |*n, c| n.* = c.index;
+            entries = next;
         }
-        return current;
-    }
-
-    /// Add a bidirectional edge between two nodes at a given layer, pruning if needed.
-    fn connectBidirectional(self: *Hnsw, new_idx: u32, neighbor_idx: u32, layer: u8, max_conn: u32) !void {
-        try self.nodes.items[new_idx].connections[layer].append(self.allocator, neighbor_idx);
-
-        if (layer >= self.nodes.items[neighbor_idx].connections.len) return;
-
-        const nconns = &self.nodes.items[neighbor_idx].connections[layer];
-        try nconns.append(self.allocator, new_idx);
-
-        if (nconns.items.len > max_conn) {
-            self.shrinkConnections(neighbor_idx, layer, max_conn);
-        }
+        return entries;
     }
 
     /// Minimum batch size before parallel dispatch kicks in. Below this
@@ -560,12 +498,13 @@ pub const Hnsw = struct {
     ///
     /// Distance computations for neighbor candidates are parallelized via
     /// thread_pool fork/join when the batch exceeds `parallel_distance_threshold`.
-    fn searchLayer(
+    /// Internal.
+    pub fn searchLayer(
         self: *const Hnsw,
         temp: Allocator,
         query: []const f32,
         entry_points: []const u32,
-        ef: u16,
+        ef: usize,
         layer: u8,
     ) ![]Candidate {
         var visited = std.AutoHashMap(u32, void).init(temp);
@@ -583,6 +522,7 @@ pub const Hnsw = struct {
             const c = Candidate{ .index = ep, .dist = d };
             try candidates.push(temp, c);
             try results.push(temp, c);
+            if (results.count() > ef) _ = results.pop();
         }
 
         // Temporary buffers for batch distance computation.
@@ -702,35 +642,6 @@ pub const Hnsw = struct {
         const node = &self.nodes.items[index];
         if (layer >= node.connections.len) return &[_]u32{};
         return node.connections[layer].items;
-    }
-
-    /// Keep only the closest `max_conn` connections for a node at a layer.
-    fn shrinkConnections(self: *Hnsw, node_idx: u32, layer: u8, max_conn: u32) void {
-        const node = &self.nodes.items[node_idx];
-        const conns = &node.connections[layer];
-        if (conns.items.len <= max_conn) return;
-
-        // Score each connection by distance to the node
-        // Use simple selection: swap the closest max_conn to the front
-        const items = conns.items;
-        for (0..max_conn) |i| {
-            var best = i;
-            var best_d = dist.compute(self.metric, node.vector, self.nodes.items[items[best]].vector);
-            for (i + 1..items.len) |j| {
-                const d = dist.compute(self.metric, node.vector, self.nodes.items[items[j]].vector);
-                if (d < best_d) {
-                    best = j;
-                    best_d = d;
-                }
-            }
-            if (best != i) {
-                const tmp = items[i];
-                items[i] = items[best];
-                items[best] = tmp;
-            }
-        }
-
-        conns.shrinkRetainingCapacity(max_conn);
     }
 };
 

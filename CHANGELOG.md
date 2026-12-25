@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Hnsw.reconnect` connects the nodes of a loaded index that a search cannot reach, and
+  returns how many there were (SONNY-8475).
+
+### Changed
+
+- Neighbors are chosen for diversity instead of distance alone, and every node keeps a
+  connection that leads to it on layer 0. The layers above are searched with a beam. Results
+  can differ from those of earlier versions; nodes have fewer connections (SONNY-8475).
+
 ### Fixed
+
+- An insert that fails leaves the index unchanged (SONNY-8475).
 
 - `m` above 32: distances of 65 to 125 neighbors are split correctly (SONNY-8475).
 - `insert`, `batchInsert` and `knnSearch` refuse NaN and infinite values with

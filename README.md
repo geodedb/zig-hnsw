@@ -88,6 +88,10 @@ All metrics follow the convention: **lower distance = more similar**.
 | `max_layers` | 16 | Maximum graph layers |
 | `seed` | 42 | Random seed for reproducible level assignment |
 
+Every node can be reached from the entry point. A search is still approximate: a
+vector far from all others can be missed when `ef_search` is small compared with
+the number of vectors that are closer to where the search enters.
+
 Higher `m` and `ef_construction` improve recall at the cost of memory and build time. Higher `ef_search` improves recall at the cost of query latency.
 
 ## Persistence
@@ -164,7 +168,7 @@ semantic-convention attributes:
 
 Vector contents are NEVER published as span attributes; only
 dimensions, `k`, batch size, and result counts are. Inner graph
-traversal (`searchLayer`, `greedyClosest`, etc.) is intentionally
+traversal (`searchLayer`, `descend`) is intentionally
 not instrumented -- it would be far too noisy.
 
 ```bash
