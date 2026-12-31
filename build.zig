@@ -229,6 +229,22 @@ pub fn build(b: *std.Build) void {
     const run_bench = b.addRunArtifact(bench_exe);
     bench_step.dependOn(&run_bench.step);
 
+    // Geode cosine index build and reproducibility check
+    const prune_step = b.step("bench-prune", "Run the cosine index benchmark");
+    const prune_exe = b.addExecutable(.{
+        .name = "bench-prune",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/prune.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "hnsw", .module = module },
+            },
+        }),
+    });
+    const run_prune = b.addRunArtifact(prune_exe);
+    prune_step.dependOn(&run_prune.step);
+
     // Incremental scale benchmark
     const scale_bench_step = b.step("scale-bench", "Run incremental scale benchmarks with JSON output");
     const scale_bench_exe = b.addExecutable(.{

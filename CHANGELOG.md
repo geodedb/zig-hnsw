@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error.InvalidVector`; distances of finite vectors are never NaN (SONNY-8475).
 - `persist.load` works with every buffer size of the reader and does not reserve memory for
   declared numbers; `persist.save` takes the shared lock (SONNY-8475).
+## [0.1.21] - 2026-12-31
+
+### Changed
+
+- Reuse scores while trimming neighbor lists during index construction.
+  Keep the original neighbor order for ties and the same persistence format.
+  Run `zig build bench-prune -Doptimize=ReleaseFast` to compare 1,024 cosine
+  vectors at 1,024 dimensions, the persisted graph and 64 searches (SONNY-668).
+  [Review the release changes](https://gitlab.devnw.com/zig/hnsw/-/merge_requests/5).
+- Make the library version match the package manifest.
 
 ## [0.1.20] - 2026-12-21
 
@@ -92,5 +102,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Basic functionality
 - Documentation and examples
 
-[Unreleased]: https://gitlab.com/devnw/zig/hnsw/-/compare/v0.1.0...HEAD
+[Unreleased]: https://gitlab.devnw.com/zig/hnsw/-/compare/v0.1.21...HEAD
+[0.1.21]: https://gitlab.devnw.com/zig/hnsw/-/compare/v0.1.20...v0.1.21
 [0.1.0]: https://gitlab.com/devnw/zig/hnsw/-/releases/v0.1.0
