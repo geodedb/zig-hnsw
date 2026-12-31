@@ -694,26 +694,34 @@ pub const Hnsw = struct {
         const conns = &node.connections[layer];
         if (conns.items.len <= max_conn) return;
 
-        // Score each connection by distance to the node
-        // Use simple selection: swap the closest max_conn to the front
+        // The default base layer trims 33 neighbors to 32. Selection
+        // used to compute 560 distances, including the same 1024-element
+        // dot products many times. Keep a bounded score buffer on the stack.
+        // A larger fanout still works without allocating on this hot path.
         const items = conns.items;
+        var buffer: [129]f32 = undefined; // 2*m + 1 through m=64
+        const scores = buffer[0..@min(items.len, buffer.len)];
+        for (scores, items[0..scores.len]) |*d, id| {
+            d.* = dist.compute(self.metric, node.vector, self.nodes.items[id].vector);
+        }
+
+        // Keep the strict comparison and swap order for equal distances.
+        // Only the unselected suffix is consulted after each swap.
         for (0..max_conn) |i| {
             var best = i;
-            var best_d = dist.compute(self.metric, node.vector, self.nodes.items[items[best]].vector);
+            var best_d = if (i < scores.len) scores[i] else dist.compute(self.metric, node.vector, self.nodes.items[items[i]].vector);
             for (i + 1..items.len) |j| {
-                const d = dist.compute(self.metric, node.vector, self.nodes.items[items[j]].vector);
+                const d = if (j < scores.len) scores[j] else dist.compute(self.metric, node.vector, self.nodes.items[items[j]].vector);
                 if (d < best_d) {
                     best = j;
                     best_d = d;
                 }
             }
             if (best != i) {
-                const tmp = items[i];
-                items[i] = items[best];
-                items[best] = tmp;
+                std.mem.swap(u32, &items[i], &items[best]);
+                if (best < scores.len) scores[best] = scores[i];
             }
         }
-
         conns.shrinkRetainingCapacity(max_conn);
     }
 };
@@ -893,4 +901,44 @@ test "Hnsw randomLevel stays in bounds" {
 test "fips-exempt annotation present on HNSW level PRNG site" {
     const src = @embedFile("hnsw.zig");
     try std.testing.expect(std.mem.indexOf(u8, src, "fips-exempt: non-security — HNSW layer assignment") != null);
+}
+
+// Reproduce the original strict comparison and swap order independently.
+// Ties can change later searches even when all retained distances agree.
+test "neighbor pruning preserves the ordered graph across score ties and cache boundaries" {
+    const alloc = std.testing.allocator;
+    var index = try Hnsw.init(alloc, 3, .euclidean, .{ .m = 4, .ef_construction = 16 });
+    defer index.deinit();
+    // A short repeating pattern includes exact duplicates and zero vectors.
+    try index.insert(0, &.{ 1, 2, 3 });
+    for (1..134) |i| {
+        const a: f32 = @floatFromInt(i % 5);
+        const b: f32 = @floatFromInt(i % 3);
+        try index.insert(i, &.{ a, b, 2 * a });
+    }
+    const links = &index.nodes.items[0].connections[0];
+    for ([_]DistanceMetric{ .cosine, .euclidean, .dot_product, .manhattan }) |metric| {
+        index.metric = metric;
+        for ([_]u32{ 4, 16, 32, 64, 128, 130, 132 }) |keep| {
+            var expected: [133]u32 = undefined;
+            const count = keep + 1;
+            for (expected[0..count], 0..) |*id, i| id.* = @intCast(133 - i);
+            links.clearRetainingCapacity();
+            try links.appendSlice(alloc, expected[0..count]);
+            for (0..keep) |i| {
+                var best = i;
+                for (i + 1..count) |j| {
+                    const q = index.nodes.items[0].vector;
+                    const left = dist.compute(metric, q, index.nodes.items[expected[j]].vector);
+                    const right = dist.compute(metric, q, index.nodes.items[expected[best]].vector);
+                    if (left < right) best = j;
+                }
+                if (best != i) std.mem.swap(u32, &expected[i], &expected[best]);
+            }
+            index.shrinkConnections(0, 0, keep);
+            try std.testing.expectEqualSlices(u32, expected[0..keep], links.items);
+            index.shrinkConnections(0, 0, keep);
+            try std.testing.expectEqualSlices(u32, expected[0..keep], links.items);
+        }
+    }
 }
