@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Keep the original neighbor order for ties and the same persistence format.
   Run `zig build bench-prune -Doptimize=ReleaseFast` to compare 1,024 cosine
   vectors at 1,024 dimensions, the persisted graph and 64 searches (SONNY-668).
+  [Review the release changes](https://gitlab.devnw.com/zig/hnsw/-/merge_requests/5).
 - Make the library version match the package manifest.
 
 ## [0.1.20] - 2026-12-21
